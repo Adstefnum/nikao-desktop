@@ -1,0 +1,1 @@
+{ "name": "nikao-desktop", "private": true, "type": "module", "scripts": { "test": "node --test desktop/*.test.js" } }

@@ -1,0 +1,4 @@
+node_modules/
+.DS_Store
+# built from the app repo (npm run build:dashboard there)
+desktop/dashboard/
