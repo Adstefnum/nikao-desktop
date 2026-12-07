@@ -400,7 +400,7 @@ const local = {
     if (b.path === 'account/google') return relay('/api/account/google', { idToken: body.idToken, current: state.account });
     if (b.path === 'partner/start' || b.path === 'partner/verify') return relay(`/api/${b.path}`, body);
     if (!state.account) throw new Error('This needs sync (Devices → Sync) and Google sign-in.');
-    if (!['account/exception', 'account/admin', 'account/settings', 'account/partner', 'account/suggest'].includes(b.path)) throw Object.assign(new Error('not found'), { status: 404 });
+    if (!['account/exception', 'account/admin', 'account/settings', 'account/partner', 'account/suggest', 'account/event'].includes(b.path)) throw Object.assign(new Error('not found'), { status: 404 });
     return relay(`/api/${b.path}`, { ...body, ...state.account });
   },
   async '/local/policy/unlock'(b) {
