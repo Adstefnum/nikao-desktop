@@ -108,10 +108,12 @@ async function pull() {
 // makes many DNS hits). Each try goes to the synced account at once, queued while
 // offline; the relay counts all devices and alerts the partner on the 3rd try.
 // Resolves with {today, partner} for the extension's block page.
-async function event(what, hit) {
+// count = false: logged, not a try (DNS hits: apps and the OS look up blocked hosts in
+// the background all night; a page the user opens is counted by the extension's block page).
+async function event(what, hit, count = true) {
   state.events.push({ t: Date.now(), rule: hit.name });
   if (state.events.length > 2000) state.events.splice(0, state.events.length - 2000);
-  const c = countTry(state.tries);
+  const c = count ? countTry(state.tries) : { tries: state.tries, counted: false };
   state.tries = c.tries;
   if (c.counted && state.account) state.pendingTries = [...(state.pendingTries ?? []), { rule: hit.name, day: c.tries.day, at: c.tries.last }].slice(-50);
   try { persist(); } catch (e) { log('persist:', e.message); }
@@ -181,7 +183,7 @@ function startDns() {
         dnsCache.set(key, { at: Date.now(), answer });
         return answer;
       }, Date.now(), siteUsage());
-      if (blocked && !ROUTER) event(name, blocked);
+      if (blocked && !ROUTER) event(name, blocked, false);
       sock.send(answer, rinfo.port, rinfo.address);
     } catch (e) {
       log('dns error', e.message);
