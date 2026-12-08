@@ -42,7 +42,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 // A blocked event loop answers no DNS at all, so its delay is the number to watch.
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 loopDelay.enable();
-const stats = { started: Date.now(), dns: { queries: 0, ok: 0, retried: 0, router: 0, servfail: 0 }, errors: {}, slowMs: {} };
+const stats = { started: Date.now(), dns: { queries: 0, ok: 0, retried: 0, plain: 0, servfail: 0 }, errors: {}, slowMs: {} };
 const countError = (m) => (stats.errors[m] = (stats.errors[m] ?? 0) + 1);
 function timed(name, f) {
   const t = performance.now();
@@ -196,26 +196,19 @@ function doh({ doh: url }, q, ip) {
 // anycast IP stops answering: try once more on the provider's second IP (a fresh socket).
 const dohRetry = (up, q) => doh(up, q, up.ip).catch((e) => (countError(e.message), stats.dns.retried++, doh(up, q, up.ip2 ?? up.ip)));
 
-// Last fallback when both DoH tries fail: plain DNS to the network's own (DHCP) server.
-// ponytail: macOS only; Windows and Linux get SERVFAIL. This skips the upstream's own
-// adult filter for that lookup (Nikao's lists still apply), so it is used only when DoH is down.
-let routerDns = null;
-async function findRouterDns() {
-  if (OS !== 'darwin') return;
-  const iface = (await run('route', ['-n', 'get', 'default'])).stdout.match(/interface: (\S+)/)?.[1];
-  const ip = iface ? (await run('ipconfig', ['getoption', iface, 'domain_name_server']).catch(() => ({ stdout: '' }))).stdout.trim() : '';
-  routerDns = /^\d+\.\d+\.\d+\.\d+$/.test(ip) && !ip.startsWith('127.') ? ip : null;
-}
+// Last fallback when both DoH tries fail: plain DNS to the same filtered provider IPs
+// (port 53). Not the network's own DNS: that one has no adult filter, and blocking the DoH
+// IPs would then turn the filter off.
 function udpDns(ip, q) {
   return new Promise((ok, fail) => {
     const s = createSocket('udp4');
     const done = (f, v) => (clearTimeout(t), s.close(), f(v));
-    const t = setTimeout(() => done(fail, new Error('router DNS timeout')), 2000);
-    s.on('message', (m) => done(ok, m)).on('error', (e) => done(fail, e));
+    const t = setTimeout(() => done(fail, new Error('plain DNS timeout')), 2000);
+    s.on('message', (m, from) => from.address === ip && m.readUInt16BE(0) === q.readUInt16BE(0) && done(ok, m)).on('error', (e) => done(fail, e));
     s.send(q, 53, ip);
   });
 }
-const lookup = (up, q) => dohRetry(up, q).catch((e) => (countError(e.message), routerDns ? (stats.dns.router++, udpDns(routerDns, q)) : Promise.reject(e)));
+const lookup = (up, q) => dohRetry(up, q).catch((e) => (countError(e.message), stats.dns.plain++, udpDns(up.ip2 ?? up.ip, q)));
 
 const dnsCache = new Map(); // "type name" → { at, answer } for forwarded answers
 function startDns() {
@@ -504,7 +497,7 @@ function health() {
     rssMb: Math.round(process.memoryUsage().rss / 1e6),
     stateMb: existsSync(STATE) ? +(statSync(STATE).size / 1e6).toFixed(1) : 0,
     listDomains: stats.listDomains ?? 0,
-    routerDns, dns: stats.dns, errors: stats.errors, slowMs: stats.slowMs,
+    dns: stats.dns, errors: stats.errors, slowMs: stats.slowMs,
   };
   loopDelay.reset();
   return h;
@@ -512,12 +505,13 @@ function health() {
 
 function startHttp() {
   createServer(async (req, res) => {
-    const url = new URL(req.url, ORIGIN);
+    let url;
     const send = (status, obj, type = 'application/json') => {
       res.writeHead(status, { 'Content-Type': type, 'Access-Control-Allow-Origin': req.headers.origin?.match(/^(chrome|moz)-extension:\/\//) || ORIGINS.has(req.headers.origin) ? req.headers.origin : ORIGIN });
       res.end(type === 'application/json' ? JSON.stringify(obj) : obj);
     };
     try {
+      url = new URL(req.url, ORIGIN);
       // DNS rebinding: a page on evil.com resolved to 127.0.0.1 still sends Host: evil.com.
       if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '')) return send(421, { error: 'bad host' });
       // Browser extension: read the compiled policy, report liveness and blocks.
@@ -558,15 +552,17 @@ function startHttp() {
   }).listen(PORT, '127.0.0.1', () => log(`dashboard on ${ORIGIN}`));
 }
 
-// On a crash, give system DNS back before exiting. launchd restarts the daemon (KeepAlive)
-// and enforceSystemDns points DNS here again; without this every lookup fails until then.
-// Only crashes: a SIGTERM (launchctl bootout) keeps DNS here, so stopping the daemon is no bypass.
+// On a crash, point system DNS at the filtered provider IPs before exiting, so lookups keep
+// working (and stay filtered) until launchd restarts the daemon (KeepAlive) and
+// enforceSystemDns points DNS here again. Fail closed: never Empty (the network's own DNS).
+// Only crashes: a SIGTERM (launchctl bootout) keeps DNS here.
 if (OS === 'darwin' && !ROUTER && !args.includes('--no-enforce')) {
   const crash = (e) => {
     log('crash:', e?.stack ?? e);
     try {
       const svcs = execFileSync('networksetup', ['-listallnetworkservices']).toString().split('\n').slice(1).filter((s) => s && !s.startsWith('*'));
-      for (const svc of svcs) execFileSync('networksetup', ['-setdnsservers', svc, 'Empty']);
+      const { ip, ip2 } = compiled.upstream;
+      for (const svc of svcs) execFileSync('networksetup', ['-setdnsservers', svc, ip, ...(ip2 ? [ip2] : [])]);
     } catch {}
     process.exit(1);
   };
@@ -596,7 +592,6 @@ if (!ROUTER) {
   startHttp();
 }
 if (!ROUTER && !args.includes('--no-enforce')) { // --no-enforce: tests / trying the dashboard
-  every(30_000, findRouterDns);
   every(30_000, enforceSystemDns);
   every(2_000, enforceApps);
   every(5_000, enforceFrozen);
