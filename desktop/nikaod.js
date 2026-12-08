@@ -14,13 +14,14 @@
 import { createServer } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import { createSocket } from 'node:dgram';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { applyEdit, compile, defaultPolicy, frozenRule, listUrls, matchApp, parseBulk, SELF_SENTENCE, settle, useCatalog } from '../shared/engine.js';
-import { filterQuery } from '../shared/dns.js';
+import { filterQuery, servfail } from '../shared/dns.js';
 import { countTry, triesToday } from '../shared/tries.js';
 import { browserPolicies, writeBrowserPolicies } from './policies.js';
 import { createSafety } from './safety.js';
@@ -37,6 +38,22 @@ const DIR = process.env.NIKAO_DATA ?? (OS === 'darwin' ? '/Library/Application S
 const GRACE_MS = 60_000; // Cold Turkey's extension grace period
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
+// Health numbers for GET /health (no sites: anyone at the computer may read them, no root).
+// A blocked event loop answers no DNS at all, so its delay is the number to watch.
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+const stats = { started: Date.now(), dns: { queries: 0, ok: 0, retried: 0, router: 0, servfail: 0 }, errors: {}, slowMs: {} };
+const countError = (m) => (stats.errors[m] = (stats.errors[m] ?? 0) + 1);
+function timed(name, f) {
+  const t = performance.now();
+  try { return f(); } finally {
+    const ms = Math.round(performance.now() - t);
+    const s = (stats.slowMs[name] ??= { last: 0, max: 0, n: 0 });
+    s.last = ms; s.max = Math.max(s.max, ms); s.n++;
+    if (ms > 500) log(`slow ${name}: ${ms} ms`);
+  }
+}
+
 // ---------------------------------------------------------------- state
 
 mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -45,7 +62,10 @@ const STATE = join(DIR, 'state.json');
 /** @type {{ account: null | { id: string, key: string }, policy: any, events: any[], lists: Record<string, { at: number, domains: string[] }> }} */
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : { account: null, policy: defaultPolicy(), events: [], lists: {} };
 state.events = state.events.map(({ t, rule }) => ({ t, rule })); // drop sites kept by older versions
-const persist = () => (writeFileSync(STATE, JSON.stringify(state), { mode: 0o600 }), chmodSync(STATE, 0o600));
+const persist = () => timed('persist', () => (writeFileSync(STATE, JSON.stringify(state), { mode: 0o600 }), chmodSync(STATE, 0o600)));
+// DNS hits come in bursts (a page full of blocked trackers): save those at most every 30 s.
+let persistTimer = null;
+const persistSoon = () => (persistTimer ??= setTimeout(() => ((persistTimer = null), persist()), 30_000));
 
 const linkArg = args.find((a) => /^[\w-]{8,}\.[\w-]{16,}$/.test(a)) ?? process.env.NIKAO_LINK;
 if (linkArg) {
@@ -67,7 +87,8 @@ async function recompile() {
     }
     listDomains.push(...(state.lists[url]?.domains ?? []));
   }
-  compiled = compile(state.policy, { listDomains, alwaysAllow: [new URL(RELAY).host] });
+  compiled = timed('compile', () => compile(state.policy, { listDomains, alwaysAllow: [new URL(RELAY).host] }));
+  stats.listDomains = listDomains.length;
   persist();
 }
 
@@ -119,7 +140,7 @@ async function event(what, hit, count = true) {
   // The site (a host, from the extension) goes along for the partner; an app name or anything else does not.
   const site = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(what) ? what.toLowerCase() : '';
   if (c.counted && state.account) state.pendingTries = [...(state.pendingTries ?? []), { rule: hit.name, site, day: c.tries.day, at: c.tries.last }].slice(-50);
-  try { persist(); } catch (e) { log('persist:', e.message); }
+  try { if (count) persist(); else persistSoon(); } catch (e) { log('persist:', e.message); }
   await sendTries();
   return { today: triesToday(Date.now(), state.tries, state.acctTries), partner: state.partner ?? null };
 }
@@ -158,10 +179,10 @@ function addSiteUsage(ids, minutes) {
 // itself forever. Connect to the provider's fixed IP instead (TLS still checks the name).
 // One kept-alive TLS connection per resolver: a fresh handshake for every lookup added ~100 ms to each new site.
 const dohAgent = new Agent({ keepAlive: true, maxSockets: 8 });
-function doh({ doh: url, ip }, q) {
+function doh({ doh: url }, q, ip) {
   return new Promise((ok, fail) => {
     const req = httpsRequest(url, {
-      method: 'POST', timeout: 5000, agent: dohAgent,
+      method: 'POST', timeout: 2500, agent: dohAgent,
       headers: { 'Content-Type': 'application/dns-message', Accept: 'application/dns-message' },
       lookup: (_h, o, cb) => (o?.all ? cb(null, [{ address: ip, family: 4 }]) : cb(null, ip, 4)),
     }, (res) => {
@@ -171,25 +192,55 @@ function doh({ doh: url, ip }, q) {
     req.on('timeout', () => req.destroy(new Error('DoH timeout'))).on('error', fail).end(q);
   });
 }
+// After sleep or a Wi-Fi change the kept-alive socket is dead (ECONNRESET, EPIPE) or one
+// anycast IP stops answering: try once more on the provider's second IP (a fresh socket).
+const dohRetry = (up, q) => doh(up, q, up.ip).catch((e) => (countError(e.message), stats.dns.retried++, doh(up, q, up.ip2 ?? up.ip)));
+
+// Last fallback when both DoH tries fail: plain DNS to the network's own (DHCP) server.
+// ponytail: macOS only; Windows and Linux get SERVFAIL. This skips the upstream's own
+// adult filter for that lookup (Nikao's lists still apply), so it is used only when DoH is down.
+let routerDns = null;
+async function findRouterDns() {
+  if (OS !== 'darwin') return;
+  const iface = (await run('route', ['-n', 'get', 'default'])).stdout.match(/interface: (\S+)/)?.[1];
+  const ip = iface ? (await run('ipconfig', ['getoption', iface, 'domain_name_server']).catch(() => ({ stdout: '' }))).stdout.trim() : '';
+  routerDns = /^\d+\.\d+\.\d+\.\d+$/.test(ip) && !ip.startsWith('127.') ? ip : null;
+}
+function udpDns(ip, q) {
+  return new Promise((ok, fail) => {
+    const s = createSocket('udp4');
+    const done = (f, v) => (clearTimeout(t), s.close(), f(v));
+    const t = setTimeout(() => done(fail, new Error('router DNS timeout')), 2000);
+    s.on('message', (m) => done(ok, m)).on('error', (e) => done(fail, e));
+    s.send(q, 53, ip);
+  });
+}
+const lookup = (up, q) => dohRetry(up, q).catch((e) => (countError(e.message), routerDns ? (stats.dns.router++, udpDns(routerDns, q)) : Promise.reject(e)));
 
 const dnsCache = new Map(); // "type name" → { at, answer } for forwarded answers
 function startDns() {
   const sock = createSocket('udp4');
   sock.on('message', async (msg, rinfo) => {
+    stats.dns.queries++;
     try {
       const { answer, blocked, name } = await filterQuery(msg, compiled, async (q) => {
         const key = q.subarray(2).toString('hex');
         const hit = dnsCache.get(key);
         if (hit && Date.now() - hit.at < 60_000) return Buffer.concat([q.subarray(0, 2), hit.answer.subarray(2)]);
-        const answer = await doh(compiled.upstream, q);
+        const answer = await lookup(compiled.upstream, q);
         if (dnsCache.size > 5000) dnsCache.clear();
         dnsCache.set(key, { at: Date.now(), answer });
         return answer;
       }, Date.now(), siteUsage());
       if (blocked && !ROUTER) event(name, blocked, false);
       sock.send(answer, rinfo.port, rinfo.address);
+      stats.dns.ok++;
     } catch (e) {
       log('dns error', e.message);
+      countError(e.message);
+      stats.dns.servfail++;
+      // Always answer: silence makes the browser wait, then show DNS_PROBE_FINISHED_BAD_CONFIG.
+      try { sock.send(servfail(msg), rinfo.port, rinfo.address); } catch {}
     }
   });
   // A busy port (another resolver, a leftover daemon) must not kill the daemon: system
@@ -445,6 +496,20 @@ const safety = createSafety({
   account: () => state.account,
 });
 
+function health() {
+  const ms = (ns) => Math.round(ns / 1e6);
+  const h = {
+    upS: Math.round((Date.now() - stats.started) / 1000),
+    loopMs: { p50: ms(loopDelay.percentile(50)), p99: ms(loopDelay.percentile(99)), max: ms(loopDelay.max) }, // since the last read
+    rssMb: Math.round(process.memoryUsage().rss / 1e6),
+    stateMb: existsSync(STATE) ? +(statSync(STATE).size / 1e6).toFixed(1) : 0,
+    listDomains: stats.listDomains ?? 0,
+    routerDns, dns: stats.dns, errors: stats.errors, slowMs: stats.slowMs,
+  };
+  loopDelay.reset();
+  return h;
+}
+
 function startHttp() {
   createServer(async (req, res) => {
     const url = new URL(req.url, ORIGIN);
@@ -456,7 +521,8 @@ function startHttp() {
       // DNS rebinding: a page on evil.com resolved to 127.0.0.1 still sends Host: evil.com.
       if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '')) return send(421, { error: 'bad host' });
       // Browser extension: read the compiled policy, report liveness and blocks.
-      if (url.pathname === '/ext/policy') return send(200, compiled);
+      if (url.pathname === '/ext/policy') return send(200, timed('ext-policy', () => JSON.stringify(compiled)), 'application/json; charset=utf-8');
+      if (url.pathname === '/health') return send(200, health());
       // Writes only from an extension, so a web page cannot fake a heartbeat (hiding a removed extension).
       if (url.pathname.startsWith('/ext/') && req.method === 'POST' && req.headers.origin && !/^(chrome|moz)-extension:\/\//.test(req.headers.origin)) return send(403, { error: 'forbidden' });
       if (url.pathname === '/ext/heartbeat' && req.method === 'POST') {
@@ -492,6 +558,21 @@ function startHttp() {
   }).listen(PORT, '127.0.0.1', () => log(`dashboard on ${ORIGIN}`));
 }
 
+// On a crash, give system DNS back before exiting. launchd restarts the daemon (KeepAlive)
+// and enforceSystemDns points DNS here again; without this every lookup fails until then.
+// Only crashes: a SIGTERM (launchctl bootout) keeps DNS here, so stopping the daemon is no bypass.
+if (OS === 'darwin' && !ROUTER && !args.includes('--no-enforce')) {
+  const crash = (e) => {
+    log('crash:', e?.stack ?? e);
+    try {
+      const svcs = execFileSync('networksetup', ['-listallnetworkservices']).toString().split('\n').slice(1).filter((s) => s && !s.startsWith('*'));
+      for (const svc of svcs) execFileSync('networksetup', ['-setdnsservers', svc, 'Empty']);
+    } catch {}
+    process.exit(1);
+  };
+  process.on('uncaughtException', crash).on('unhandledRejection', crash);
+}
+
 // ---------------------------------------------------------------- main
 
 const every = (ms, f) => {
@@ -515,6 +596,7 @@ if (!ROUTER) {
   startHttp();
 }
 if (!ROUTER && !args.includes('--no-enforce')) { // --no-enforce: tests / trying the dashboard
+  every(30_000, findRouterDns);
   every(30_000, enforceSystemDns);
   every(2_000, enforceApps);
   every(5_000, enforceFrozen);
