@@ -103,7 +103,8 @@ async function pull() {
   await recompile();
 }
 
-// Only when and which rule, never the site: nothing for someone at the computer to read.
+// The local log keeps only when and which rule: nothing for someone at the computer to read.
+// A try sent to the account also carries the site's host, for the partner's message.
 // Tries per local day (shared/tries.js): hits within 60 s are one try (one page load
 // makes many DNS hits). Each try goes to the synced account at once, queued while
 // offline; the relay counts all devices and alerts the partner on the 3rd try.
@@ -115,7 +116,9 @@ async function event(what, hit, count = true) {
   if (state.events.length > 2000) state.events.splice(0, state.events.length - 2000);
   const c = count ? countTry(state.tries) : { tries: state.tries, counted: false };
   state.tries = c.tries;
-  if (c.counted && state.account) state.pendingTries = [...(state.pendingTries ?? []), { rule: hit.name, day: c.tries.day, at: c.tries.last }].slice(-50);
+  // The site (a host, from the extension) goes along for the partner; an app name or anything else does not.
+  const site = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(what) ? what.toLowerCase() : '';
+  if (c.counted && state.account) state.pendingTries = [...(state.pendingTries ?? []), { rule: hit.name, site, day: c.tries.day, at: c.tries.last }].slice(-50);
   try { persist(); } catch (e) { log('persist:', e.message); }
   await sendTries();
   return { today: triesToday(Date.now(), state.tries, state.acctTries), partner: state.partner ?? null };
@@ -269,6 +272,11 @@ const kill = (pid) => (OS === 'win32' ? run('taskkill', ['/F', '/PID', String(pi
 const heartbeats = new Map(); // browser key → { at, incognito }
 const firstSeen = new Map(); // browser key → first time seen running without heartbeat
 
+// The browser's own program only (Safari.app/Contents/MacOS/Safari). Safari's helpers
+// (Safari.app/Contents/XPCServices/…ContentBlockerLoader.xpc) start by themselves; closing
+// them counted 3 tries every few minutes, day and night.
+const unsupported = (p) => UNSUPPORTED.some((u) => (u.includes('/') ? p.path.includes(u) : OS === 'win32' ? p.name === u : p.path.includes(`/${u}.app/contents/macos/`)));
+
 async function enforceApps() {
   const now = Date.now();
   const procs = await processes();
@@ -284,7 +292,7 @@ async function enforceApps() {
       continue;
     }
     // Exact app names only: a loose substring hit macOS services ("safarisafebrowsing") and killed them every 2 s.
-    if (compiled.blockUnsupportedBrowsers && UNSUPPORTED.some((u) => p.name === u || p.path.includes(`/${u}.app/`) || (u.includes('/') && p.path.includes(u)))) {
+    if (compiled.blockUnsupportedBrowsers && unsupported(p)) {
       await kill(p.pid);
       if (!killed.has(p.name)) event(p.name, { name: 'Unsupported browser', why: 'Nikao can’t check pages in it' });
       killed.add(p.name);
