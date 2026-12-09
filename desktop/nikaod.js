@@ -11,6 +11,7 @@
 // Runs as root (LaunchDaemon) on macOS so it can set DNS and stop any app; on
 // Windows as an elevated logon task. See install.js.
 
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import { createSocket } from 'node:dgram';
@@ -62,6 +63,7 @@ const STATE = join(DIR, 'state.json');
 /** @type {{ account: null | { id: string, key: string }, policy: any, events: any[], lists: Record<string, { at: number, domains: string[] }> }} */
 const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, 'utf8')) : { account: null, policy: defaultPolicy(), events: [], lists: {} };
 state.events = state.events.map(({ t, rule }) => ({ t, rule })); // drop sites kept by older versions
+state.device ??= randomUUID(); // this computer's own heartbeat on the relay (install.js reads it too)
 const persist = () => timed('persist', () => (writeFileSync(STATE, JSON.stringify(state), { mode: 0o600 }), chmodSync(STATE, 0o600)));
 // DNS hits come in bursts (a page full of blocked trackers): save those at most every 30 s.
 let persistTimer = null;
@@ -588,6 +590,8 @@ await pull();
 await startDns();
 every(60_000, pull);
 every(60_000, sendTries);
+// Hourly check-in: a computer silent for a day (Nikao removed, or killed while offline) alerts the partner.
+every(3600_000, async () => state.account && relay('/api/account/event', { ...state.account, beat: true, device: state.device }).catch(() => {}));
 if (!ROUTER) {
   startHttp();
 }

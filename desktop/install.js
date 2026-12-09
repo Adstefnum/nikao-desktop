@@ -2,8 +2,8 @@
 // Installs the Nikao daemon to start at boot and restart if killed.
 //   sudo node install.js [link-code]        install / update
 //   sudo node install.js --router [code]    router (LAN DNS) mode on this machine
-//   sudo node install.js --uninstall        only when your blocks are not locked
-//   sudo node install.js --uninstall --admin  local dev admin: ignores the lock (ponytail: testing only, remove before public release)
+//   sudo node install.js --uninstall              with a partner: sends them a request for a code
+//   sudo node install.js --uninstall --code 123456  with your partner's code (or after they tap Approve)
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -27,7 +27,55 @@ if (OS !== 'win32' && process.getuid?.() !== 0) {
 if (args.includes('--uninstall')) {
   const state = existsSync(join(DATA, 'state.json')) ? JSON.parse(readFileSync(join(DATA, 'state.json'), 'utf8')) : null;
   const lock = state?.policy?.lock;
-  if (lock && lock.type !== 'none' && !(lock.type === 'until' && lock.until < Date.now()) && !args.includes('--admin')) {
+  const locked = lock && lock.type !== 'none' && !(lock.type === 'until' && lock.until < Date.now());
+  // Every uninstall talks to the relay first. Offline = no uninstall, so pulling the cable doesn't hide it.
+  const relay = async (path, body) => {
+    const res = await fetch(`${process.env.NIKAO_RELAY ?? 'https://nikao-relay.vercel.app'}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...state.account, ...body }),
+      signal: AbortSignal.timeout(15_000),
+    }).catch(() => null);
+    if (!res || res.status >= 500) {
+      console.error('Connect to the internet first: Nikao tells your partner before it is removed.');
+      process.exit(1);
+    }
+    return { status: res.status, ...(await res.json().catch(() => ({}))) };
+  };
+  const PENDING = join(DATA, 'uninstall.json'); // the open request's nonce, between the two runs
+  let approved = false;
+  if (state?.account) {
+    if (lock?.type === 'until' && lock.until > Date.now()) {
+      console.error(`Your blocks are locked until ${new Date(lock.until).toLocaleString()}. Nikao can be removed after that.`);
+      process.exit(1);
+    }
+    const nonce = existsSync(PENDING) ? JSON.parse(readFileSync(PENDING, 'utf8')).nonce : null;
+    if (nonce) {
+      const code = args.includes('--code') ? args[args.indexOf('--code') + 1] : undefined;
+      const r = await relay('/api/account/event', { uninstall: { nonce, code }, device: state.device });
+      if (!r.ok) {
+        if (!/approved this yet|doesn't match/.test(r.error ?? '')) rmSync(PENDING, { force: true }); // expired or refused: ask again next run
+        console.error(r.error ?? 'Your partner has not approved this.');
+        process.exit(1);
+      }
+      rmSync(PENDING, { force: true });
+      approved = true;
+    } else {
+      // The reason must equal UNINSTALL in the relay's policy/unlock.js.
+      const r = await relay('/api/policy/unlock', { reasons: ['Uninstall Nikao from a computer'] });
+      if (r.nonce) {
+        writeFileSync(PENDING, JSON.stringify({ nonce: r.nonce }));
+        console.log('Your partner got a request to approve this. Ask them for the code, then run:\n  sudo node install.js --uninstall --code <code>\nIf they tap Approve in the Nikao app, run it without --code.');
+        process.exit(1);
+      }
+      // No partner linked: nobody to ask, so only the lock rule below applies.
+      if (!/No accountability partner|no longer linked/.test(r.error ?? '')) {
+        console.error(r.error ?? 'Could not ask your partner.');
+        process.exit(1);
+      }
+    }
+  }
+  if (locked && !approved) {
     console.error(`Your blocks are locked (${lock.type}). Remove the lock in the Nikao dashboard first (it goes through the lock).`);
     process.exit(1);
   }
