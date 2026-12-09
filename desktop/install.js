@@ -103,11 +103,19 @@ if (args.includes('--uninstall')) {
   process.exit(0);
 }
 
-if (!existsSync(join(HERE, 'dashboard', 'index.html'))) {
+// The app lives in its own repo (nikao), cloned next to this one or at NIKAO_APP. Built on every
+// install, so an update never serves an old dashboard; without the repo, an existing build is kept.
+const app = process.env.NIKAO_APP ?? join(ROOT, '..', 'nikao');
+if (existsSync(join(app, 'package.json'))) {
   console.log('Building the dashboard (the Nikao app for web)…');
-  // The app lives in its own repo (nikao), cloned next to this one or at NIKAO_APP.
-  const app = process.env.NIKAO_APP ?? join(ROOT, '..', 'nikao');
-  sh('npm', ['run', 'build:dashboard'], { cwd: app, shell: OS === 'win32', env: { ...process.env, DASHBOARD_DIR: join(HERE, 'dashboard') } });
+  rmSync(join(HERE, 'dashboard'), { recursive: true, force: true });
+  const env = { DASHBOARD_DIR: join(HERE, 'dashboard'), PATH: `${dirname(process.execPath)}:${process.env.PATH}` };
+  // As the person who ran sudo, so the app repo gets no root-owned cache files.
+  if (OS !== 'win32' && process.env.SUDO_USER) sh('sudo', ['-u', process.env.SUDO_USER, 'env', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), 'npm', 'run', 'build:dashboard'], { cwd: app });
+  else sh('npm', ['run', 'build:dashboard'], { cwd: app, shell: OS === 'win32', env: { ...process.env, DASHBOARD_DIR: env.DASHBOARD_DIR } });
+} else if (!existsSync(join(HERE, 'dashboard', 'index.html'))) {
+  console.error(`The dashboard needs the Nikao app repo at ${app} (or set NIKAO_APP).`);
+  process.exit(1);
 }
 rmSync(APP, { recursive: true, force: true });
 cpSync(join(ROOT, 'shared'), join(APP, 'shared'), { recursive: true, filter: (f) => !f.endsWith('.test.js') });
