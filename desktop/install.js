@@ -119,7 +119,9 @@ if (existsSync(join(app, 'package.json'))) {
 }
 rmSync(APP, { recursive: true, force: true });
 cpSync(join(ROOT, 'shared'), join(APP, 'shared'), { recursive: true, filter: (f) => !f.endsWith('.test.js') });
-cpSync(HERE, join(APP, 'desktop'), { recursive: true, filter: (f) => !f.includes('node_modules') });
+// Only desktop/node_modules: the dashboard's fonts live in dashboard/assets/node_modules (Expo web export),
+// and without them the app waits on its fonts forever (a blank page).
+cpSync(HERE, join(APP, 'desktop'), { recursive: true, filter: (f) => f !== join(HERE, 'node_modules') });
 
 const daemonArgs = [join(APP, 'desktop', 'nikaod.js'), ...args.filter((a) => a === '--router' || /^[\w-]{8,}\.[\w-]{16,}$/.test(a))];
 if (OS === 'darwin') {
