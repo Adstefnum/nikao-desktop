@@ -130,7 +130,7 @@ async function pull() {
 // A try sent to the account also carries the site's host, for the partner's message.
 // Tries per local day (shared/tries.js): hits within 60 s are one try (one page load
 // makes many DNS hits). Each try goes to the synced account at once, queued while
-// offline; the relay counts all devices and alerts the partner on the 3rd try.
+// offline; the relay counts all devices and alerts the partner on every try.
 // Resolves with {today, partner} for the extension's block page.
 // count = false: logged, not a try (DNS hits: apps and the OS look up blocked hosts in
 // the background all night; a page the user opens is counted by the extension's block page).
